@@ -24,6 +24,11 @@ const fmtBytes = b => !b ? '—' : b < 1048576 ? (b / 1024).toFixed(0) + ' KB' :
 const hoje = () => new Date().toISOString().slice(0, 10);
 const baseUrl = () => CFG.URL_PUBLICA || (location.origin + location.pathname);
 const linkValidacao = cod => `${baseUrl()}?validar=${encodeURIComponent(cod)}`;
+const linkCertificado = cod => `${baseUrl()}?certificado=${encodeURIComponent(cod)}`;
+// "ELLU-MP-002", "mp2", "MP 002" → "MP2" (mesma regra da função chave_equip no Supabase)
+const chaveEquip = s => { const m = String(s || '').toUpperCase().replace(/^\s*ELLU[-_ ]?/, '').match(/^\s*([A-Z]+)[-_ ]*0*([0-9]+)\s*$/); return m ? m[1] + m[2] : null; };
+// sugere o código do equipamento pelo nome do arquivo (ex.: "Cert_MP-002_2026.pdf" → "MP-002")
+const sugereCodigo = nome => { const m = String(nome || '').toUpperCase().match(/(?:^|[^A-Z0-9])([A-Z]{2,4})[-_ ]?([0-9]{2,3})(?![0-9])/); return m ? `${m[1]}-${m[2]}` : ''; };
 const nomeArquivo = r => `${String(r.numero).replace(/[^\w.-]+/g, '_')}_rev${r.revisao}.pdf`;
 const safe = s => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^\w.-]+/g, '_');
 const extDe = n => (String(n || '').match(/\.[a-z0-9]{1,5}$/i) || [''])[0].toLowerCase();
@@ -198,6 +203,8 @@ function SupaAPI() {
     },
     async validar(codigo) { return ok(await sb.rpc('validar_relatorio', { p_codigo: codigo }))[0] || null; },
     async validarHash(hash) { return ok(await sb.rpc('validar_por_hash', { p_hash: hash }))[0] || null; },
+    async certificadoPublico(codigo) { return ok(await sb.rpc('certificado_publico', { p_codigo: codigo }))[0] || null; },
+    async urlCertificado(path) { return ok(await bucket().createSignedUrl(path, 600)).signedUrl; },
     // ---- admin
     async clientes() { return ok(await sb.from('clientes').select('*').order('nome')); },
     async salvarCliente(c) { return ok(await sb.from('clientes').upsert(c).select().single()); },
@@ -432,6 +439,16 @@ function DemoAPI() {
     async atualizarRelatorio(id, patch) { Object.assign(rel.find(r => r.id === id), patch); },
     async acessos() { return clone(log); },
     async documentos() { await prontoDocs; return clone(atual.papel === 'admin' ? docs : docs.filter(d => d.ativo)); },
+    async certificadoPublico(c) {
+      await prontoDocs;
+      const k = chaveEquip(c); if (!k) return null;
+      const [, L, n] = k.match(/^([A-Z]+)([0-9]+)$/);
+      const re = new RegExp(`(^|[^A-Z0-9])${L}[-_ ]?0*${n}([^0-9]|$)`);
+      const achados = docs.filter(d => d.ativo && (chaveEquip(d.codigo_equipamento) === k || (!d.codigo_equipamento && re.test(String(d.equipamento + ' ' + d.arquivo_nome).toUpperCase()))))
+        .sort((a, b) => String(b.data_calibracao || '').localeCompare(String(a.data_calibracao || '')));
+      return achados[0] ? clone(achados[0]) : null;
+    },
+    async urlCertificado(path) { return URL.createObjectURL(blobs.get(path)); },
     async logDoc(d, acao) { log.unshift({ id: log.length + 1, documento_id: d.id, user_id: atual.id, acao, created_at: new Date().toISOString() }); },
     async publicarDocumentos(itens) {
       const novos = itens.map(it => { const d = { id: nid('d'), ...it.meta, ativo: true, arquivo_path: nid('p'), arquivo_nome: it.file.name, tamanho_bytes: it.file.size, hash_sha256: it.hash, created_at: new Date().toISOString() }; blobs.set(d.arquivo_path, it.file); return d; });
@@ -466,6 +483,7 @@ const app = () => $('#app');
 async function iniciar() {
   await Promise.all([logoPronto, seloPronto]);
   const qs = new URLSearchParams(location.search);
+  if (qs.has('certificado')) return viewCertificado(qs.get('certificado'));
   if (qs.has('validar')) return viewValidar(qs.get('validar'));
 
   const tipo = HASH_INICIAL.get('type');
@@ -647,6 +665,60 @@ function viewValidar(codigoInicial = '') {
     try { mostrar(await API.validarHash(await sha256(f)), 'hash'); } catch (e) { res.innerHTML = ''; toast(traduzErro(e), 'erro'); }
   });
   if (codigoInicial) porCodigo();
+}
+
+/* ---------------------------------------------------------------------
+   Certificado de calibração público (QR da etiqueta do equipamento)
+   --------------------------------------------------------------------- */
+function viewCertificado(codigoInicial = '') {
+  const logado = !!S.perfil;
+  app().innerHTML = `${demoFlag()}<div class="auth-wrap"><div class="auth-card largo">
+    ${logoHtml()}<p class="auth-sub">Certificado de Calibração do Equipamento</p>
+    <form id="f-cert">
+      <label class="f">Código do equipamento <span class="opt">(etiqueta patrimonial)</span>
+        <div style="display:flex;gap:8px"><input class="in" name="codigo" placeholder="Ex.: MP-002" style="text-transform:uppercase;font-family:ui-monospace,monospace;letter-spacing:1px" value="${esc(codigoInicial)}" required>
+        <button class="btn btn-pri">${ic('search')} Consultar</button></div></label>
+    </form>
+    <div id="res-cert"></div>
+    <div class="auth-links"><button class="btn-link" id="voltar">← ${logado ? 'Voltar ao portal' : 'Ir para o portal'}</button></div>
+    ${seloHtml(64)}
+  </div></div>`;
+  $('#voltar').onclick = () => { history.replaceState(null, '', location.pathname); logado ? entrar() : viewLogin(); };
+  const res = $('#res-cert');
+  const mostrar = (d, cod) => {
+    if (!d) {
+      res.innerHTML = `<div class="valid-res erro"><h3>${ic('xc')} Certificado não encontrado</h3>
+        <p style="margin:0">Não há certificado de calibração publicado para <b>${esc(cod)}</b>. Entre em contato com a ${esc(CFG.EMPRESA || 'Éllu Ambiental')}${CFG.CONTATO_EMAIL ? ` (${esc(CFG.CONTATO_EMAIL)})` : ''}.</p></div>`;
+      return;
+    }
+    const dias = d.validade ? Math.round((new Date(d.validade + 'T12:00:00') - new Date(hoje() + 'T12:00:00')) / 86400000) : null;
+    const vencido = !d.validade_indeterminada && dias !== null && dias < 0;
+    const cls = vencido ? 'erro' : (!d.validade_indeterminada && dias !== null && dias <= 30) ? 'alerta' : 'ok';
+    const tit = vencido ? `${ic('alert')} Certificado vencido` : `${ic('shield')} Certificado de calibração ${cls === 'alerta' ? 'próximo do vencimento' : 'válido'}`;
+    res.innerHTML = `<div class="valid-res ${cls}"><h3>${tit}</h3><dl>
+      <dt>Equipamento</dt><dd>${esc(d.equipamento)}${d.tipo_equipamento ? ` <span style="color:var(--muted)">· ${esc(d.tipo_equipamento)}</span>` : ''}</dd>
+      <dt>Nº do certificado</dt><dd>${esc(d.numero_certificado || '—')}</dd>
+      <dt>Data da calibração</dt><dd>${fmtData(d.data_calibracao)}</dd>
+      <dt>Validade</dt><dd>${d.validade_indeterminada ? 'Indeterminada (somente calibração inicial)' : fmtData(d.validade)}</dd></dl>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">
+        <button class="btn btn-pri" id="cert-abrir">${ic('file')} Abrir certificado</button>
+        <button class="btn" id="cert-baixar">${ic('download')} Baixar PDF</button></div></div>`;
+    const url = () => API.urlCertificado(d.arquivo_path);
+    $('#cert-abrir').onclick = e => comBotao(e.currentTarget, async () => {
+      const w = window.open('', '_blank');
+      try { const u = await url(); if (w) w.location = u; else location.href = u; } catch (err) { if (w) w.close(); toast(traduzErro(err), 'erro'); }
+    });
+    $('#cert-baixar').onclick = e => comBotao(e.currentTarget, async () => {
+      try { const r = await fetch(await url()); baixarBlob(await r.blob(), d.arquivo_nome || `${safe(d.numero_certificado || 'certificado')}.pdf`); }
+      catch (err) { toast(traduzErro(err), 'erro'); }
+    });
+  };
+  const consultar = async () => {
+    const c = $('#f-cert').codigo.value.trim(); if (!c) return;
+    await comBotao($('#f-cert button'), async () => { try { mostrar(await API.certificadoPublico(c), c.toUpperCase()); } catch (e) { toast(traduzErro(e), 'erro'); } });
+  };
+  $('#f-cert').onsubmit = e => { e.preventDefault(); consultar(); };
+  if (codigoInicial) consultar();
 }
 
 function ligarDrop(el, onFile, multi = false) {
@@ -1024,7 +1096,7 @@ function renderDocs() {
     ? `<div class="vazio">${ic('file')}<div>${S.documentos.length ? 'Nenhum documento encontrado.' : adm ? 'Nenhum certificado publicado. Clique em “Publicar certificados”.' : 'Nenhum certificado disponível no momento.'}</div></div>`
     : `<div class="tb-wrap"><table class="tb resp"><thead><tr><th>Equipamento / documento</th><th>Nº do certificado</th><th>Calibração</th><th>Validade</th>${adm ? '<th>Situação</th>' : ''}<th></th></tr></thead><tbody>
       ${l.map(d => `${cab(d)}<tr data-id="${d.id}">
-        <td data-l="Equipamento"><b>${esc(d.equipamento)}</b><div class="sub">${esc([d.tipo_equipamento, d.categoria].filter(Boolean).join(' · '))}</div></td>
+        <td data-l="Equipamento"><b>${esc(d.equipamento)}</b><div class="sub">${esc([d.codigo_equipamento && `Etiqueta ${d.codigo_equipamento}`, d.tipo_equipamento, d.categoria].filter(Boolean).join(' · '))}</div></td>
         <td data-l="Nº certificado">${esc(d.numero_certificado || '—')}</td>
         <td data-l="Calibração">${fmtData(d.data_calibracao)}</td>
         <td data-l="Validade">${validadeBadge(d)}</td>
@@ -1067,8 +1139,9 @@ function modalNovosDocumentos() {
     lista.innerHTML = itens.map((it, i) => `<div class="hist-item" style="flex-direction:column;align-items:stretch" data-i="${i}">
         <div style="display:flex;justify-content:space-between;gap:8px"><span style="font-size:12px;color:var(--muted);word-break:break-all">${ic('file', 'i i-sm')}${esc(it.file.name)} · ${fmtBytes(it.file.size)}</span>
           <button type="button" class="icon-btn" data-rm="${i}" title="Remover">${ic('x')}</button></div>
-        <div class="grid2"><label class="f">Tipo de equipamento<input class="in" data-k="tipo_equipamento" list="dl-tipo" placeholder="Multiparâmetro, Turbidímetro…" value="${esc(it.meta.tipo_equipamento || '')}"></label>
-          <label class="f">Equipamento<input class="in" data-k="equipamento" value="${esc(it.meta.equipamento)}"></label></div>
+        <div class="grid3"><label class="f">Tipo de equipamento<input class="in" data-k="tipo_equipamento" list="dl-tipo" placeholder="Multiparâmetro, Turbidímetro…" value="${esc(it.meta.tipo_equipamento || '')}"></label>
+          <label class="f">Equipamento<input class="in" data-k="equipamento" value="${esc(it.meta.equipamento)}"></label>
+          <label class="f" title="Código da etiqueta no Controle de Equipamentos — liga o QR da etiqueta a este certificado">Código na etiqueta<input class="in" data-k="codigo_equipamento" placeholder="Ex.: MP-002" style="text-transform:uppercase" value="${esc(it.meta.codigo_equipamento || '')}"></label></div>
         <div class="grid3"><label class="f">Nº do certificado<input class="in" data-k="numero_certificado" value="${esc(it.meta.numero_certificado || '')}"></label>
           <label class="f">Data da calibração<input class="in" type="date" data-k="data_calibracao" value="${esc(it.meta.data_calibracao || '')}"></label>
           <label class="f">Validade<input class="in" type="date" data-k="validade" value="${esc(it.meta.validade || '')}"${it.meta.validade_indeterminada ? ' disabled' : ''}>
@@ -1088,7 +1161,7 @@ function modalNovosDocumentos() {
       const hash = await sha256(f);
       if (itens.some(x => x.hash === hash) || S.documentos.some(d => d.hash_sha256 === hash)) { toast(`${f.name} já foi enviado.`, 'erro'); continue; }
       const tipo = adivinhaTipo(f.name);
-      itens.push({ file: f, hash, meta: { tipo_equipamento: tipo, equipamento: f.name.replace(/\.[^.]+$/, '').replace(/[_]+/g, ' '), numero_certificado: '', data_calibracao: '', validade: '',
+      itens.push({ file: f, hash, meta: { tipo_equipamento: tipo, equipamento: f.name.replace(/\.[^.]+$/, '').replace(/[_]+/g, ' '), codigo_equipamento: sugereCodigo(f.name), numero_certificado: '', data_calibracao: '', validade: '',
         validade_indeterminada: tipo === 'Turbidímetro' } });
     }
     render();
@@ -1098,6 +1171,7 @@ function modalNovosDocumentos() {
     const categoria = $('#nd-cat', m.el).value.trim() || 'Certificado de calibração';
     for (const it of itens) if (!it.meta.equipamento.trim()) return toast('Informe o equipamento de todos os arquivos.', 'erro');
     const payload = itens.map(it => ({ file: it.file, hash: it.hash, meta: { categoria, tipo_equipamento: (it.meta.tipo_equipamento || '').trim() || null, equipamento: it.meta.equipamento.trim(),
+      ...((it.meta.codigo_equipamento || '').trim() ? { codigo_equipamento: it.meta.codigo_equipamento.trim().toUpperCase() } : {}),
       numero_certificado: it.meta.numero_certificado.trim() || null, data_calibracao: it.meta.data_calibracao || null,
       validade: it.meta.validade_indeterminada ? null : (it.meta.validade || null), validade_indeterminada: !!it.meta.validade_indeterminada } }));
     await comBotao(e.currentTarget, async () => {
@@ -1116,7 +1190,9 @@ function modalDocumento(d) {
       <div class="grid2"><label class="f">Categoria<input class="in" name="categoria" value="${esc(d.categoria || '')}"></label>
         <label class="f">Tipo de equipamento<input class="in" name="tipo_equipamento" list="dl-tipo2" placeholder="Multiparâmetro, Turbidímetro…" value="${esc(d.tipo_equipamento || '')}">
           <datalist id="dl-tipo2">${tiposEquip().map(c => `<option value="${esc(c)}">`).join('')}</datalist></label></div>
-      <label class="f">Equipamento / documento<input class="in" name="equipamento" value="${esc(d.equipamento)}"></label>
+      <div class="grid2"><label class="f">Equipamento / documento<input class="in" name="equipamento" value="${esc(d.equipamento)}"></label>
+        <label class="f">Código na etiqueta <span class="opt">(QR do certificado)</span><input class="in" name="codigo_equipamento" placeholder="Ex.: MP-002" style="text-transform:uppercase" value="${esc(d.codigo_equipamento || '')}"></label></div>
+      ${d.codigo_equipamento ? `<div style="font-size:12px;color:var(--muted);margin-top:-4px">Link público: <a href="${esc(linkCertificado(d.codigo_equipamento))}" target="_blank" rel="noopener">${esc(linkCertificado(d.codigo_equipamento))}</a></div>` : ''}
       <div class="grid3"><label class="f">Nº do certificado<input class="in" name="numero_certificado" value="${esc(d.numero_certificado || '')}"></label>
         <label class="f">Data da calibração<input class="in" type="date" name="data_calibracao" value="${esc(d.data_calibracao || '')}"></label>
         <label class="f">Validade<input class="in" type="date" name="validade" value="${esc(d.validade || '')}"${d.validade_indeterminada ? ' disabled' : ''}>
@@ -1139,6 +1215,7 @@ function modalDocumento(d) {
     if (!f.equipamento.value.trim()) return toast('Informe o equipamento.', 'erro');
     const patch = { categoria: f.categoria.value.trim() || 'Certificado de calibração', tipo_equipamento: f.tipo_equipamento.value.trim() || null,
       equipamento: f.equipamento.value.trim(), numero_certificado: f.numero_certificado.value.trim() || null, data_calibracao: f.data_calibracao.value || null,
+      ...(f.codigo_equipamento.value.trim() || d.codigo_equipamento ? { codigo_equipamento: f.codigo_equipamento.value.trim().toUpperCase() || null } : {}),
       validade: f.indeterminada.checked ? null : (f.validade.value || null), validade_indeterminada: f.indeterminada.checked, ativo: f.ativo.checked };
     await comBotao(e.currentTarget, async () => {
       try {
